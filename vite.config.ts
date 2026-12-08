@@ -1,5 +1,6 @@
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
@@ -11,10 +12,11 @@ function aiProxyPlugin(env: Record<string, string>): Plugin {
   };
 
   async function loadServerMiddlewares() {
-    // @ts-expect-error: プレーンな ESM モジュール（型定義なし）
-    const { createAiProxy } = await import('./server/aiProxy.mjs');
-    // @ts-expect-error: プレーンな ESM モジュール（型定義なし）
-    const { createBrandApi } = await import('./server/brandDb.mjs');
+    const aiPath = resolve(process.cwd(), 'server/aiProxy.mjs');
+    const dbPath = resolve(process.cwd(), 'server/brandDb.mjs');
+    if (!existsSync(aiPath) || !existsSync(dbPath)) return null;
+    const { createAiProxy } = await import(pathToFileURL(aiPath).href);
+    const { createBrandApi } = await import(pathToFileURL(dbPath).href);
     return {
       proxy: createAiProxy(env),
       brands: createBrandApi(env.BRAND_DB_PATH || 'data/brands.sqlite'),
@@ -52,23 +54,27 @@ function aiProxyPlugin(env: Record<string, string>): Plugin {
         }
         createReadStream(target).pipe(res);
       });
-      const { brands, proxy } = await loadServerMiddlewares();
-      server.middlewares.use(brands);
-      server.middlewares.use(proxy);
+      const mw = await loadServerMiddlewares();
+      if (mw) {
+        server.middlewares.use(mw.brands);
+        server.middlewares.use(mw.proxy);
+      }
     },
     async configurePreviewServer(server) {
-      const { brands, proxy } = await loadServerMiddlewares();
-      server.middlewares.use(brands);
-      server.middlewares.use(proxy);
+      const mw = await loadServerMiddlewares();
+      if (mw) {
+        server.middlewares.use(mw.brands);
+        server.middlewares.use(mw.proxy);
+      }
     },
   };
 }
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
   const env = { ...process.env, ...loadEnv(mode, process.cwd(), '') } as Record<string, string>;
   const port = 3000;
   return {
-    base: env.VITE_BASE || '/',
+    base: env.VITE_BASE || (command === 'build' ? './' : '/'),
     plugins: [react(), aiProxyPlugin(env)],
     server: {
       port,
