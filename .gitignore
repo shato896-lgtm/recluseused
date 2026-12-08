@@ -20,4 +20,6 @@ IMG_3332.png
 # ロリポップ本番用シークレット設定（APIキーは絶対にGitHubへ含めない）
 deploy/lolipop/api/config.php
 lolipop-upload/api/config.php
+.lolipop/
+
 
