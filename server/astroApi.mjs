@@ -5,7 +5,20 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
-import { buildGenerateParams, resolveModels } from './aiProxy.mjs';
+import {
+  MODEL_TIMEOUT_MS,
+  TOTAL_REQUEST_BUDGET_MS,
+  buildGenerateParams,
+  callWithTimeout,
+  configForModel,
+  extractErrorInfo,
+  isSchemaUnsupportedError,
+  normalizeApiKey,
+  orderModelsWithCache,
+  resolveModels,
+  shouldFallbackModelError,
+  stripResponseJsonSchema,
+} from './aiProxy.mjs';
 import { openBrandDb } from './brandDb.mjs';
 
 const MAX_BODY = 15 * 1024 * 1024;
@@ -13,12 +26,14 @@ const hits = new Map();
 
 let cachedKey = '';
 let cachedAi = null;
+let lastWorkingModel = '';
 
 function getAiClient() {
-  const key = (process.env.GEMINI_API_KEY || '').trim();
+  const key = normalizeApiKey(process.env.GEMINI_API_KEY);
   if (!key) return null;
   if (key !== cachedKey || !cachedAi) {
     cachedKey = key;
+    lastWorkingModel = '';
     cachedAi = new GoogleGenAI({
       apiKey: key,
       httpOptions: {
@@ -57,25 +72,6 @@ function isRateLimited(ip) {
   return list.length > maxHits;
 }
 
-function extractErrorInfo(err) {
-  const rawStatus = Number(err?.status ?? err?.statusCode ?? err?.code);
-  const status = Number.isFinite(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 502;
-  let message = typeof err?.message === 'string' ? err.message : 'Gemini API の呼び出しに失敗しました';
-  try {
-    const parsed = JSON.parse(message);
-    if (parsed?.error?.message) {
-      message = parsed.error.message;
-      const innerCode = Number(parsed.error.code);
-      if (Number.isFinite(innerCode) && innerCode >= 400 && innerCode <= 599) {
-        return { status: innerCode, message };
-      }
-    }
-  } catch {
-    /* plain text message */
-  }
-  return { status, message };
-}
-
 function clientIp(request) {
   const forwarded = request.headers.get('x-forwarded-for') || '';
   const first = forwarded.split(',')[0].trim();
@@ -83,7 +79,7 @@ function clientIp(request) {
 }
 
 export async function handleAiStatus() {
-  const models = resolveModels(process.env.GEMINI_MODEL);
+  const models = orderModelsWithCache(resolveModels(process.env.GEMINI_MODEL), lastWorkingModel);
   const ai = getAiClient();
   return jsonResponse({ available: !!ai, model: models[0] }, 200, 'no-store');
 }
@@ -130,25 +126,58 @@ export async function handleAiAnalyze({ request }) {
     return jsonResponse({ error: { message: '不正なリクエストです' } }, 400);
   }
 
-  const models = resolveModels(process.env.GEMINI_MODEL);
+  const models = orderModelsWithCache(resolveModels(process.env.GEMINI_MODEL), lastWorkingModel);
+  const deadline = Date.now() + TOTAL_REQUEST_BUDGET_MS;
   let lastErr = null;
+
   for (const model of models) {
+    const remaining = deadline - Date.now();
+    if (remaining < 2000) {
+      lastErr = { status: 504, message: 'AIの応答に時間がかかりすぎたため中断しました。もう一度ためしてください' };
+      break;
+    }
+    const baseCfg = configForModel(params.config, model);
+    const attempt = async (cfg) => {
+      const budget = Math.min(MODEL_TIMEOUT_MS, Math.max(2000, deadline - Date.now()));
+      return callWithTimeout(
+        (signal) =>
+          ai.models.generateContent({
+            model,
+            contents: params.contents,
+            config: { ...cfg, abortSignal: signal },
+          }),
+        budget,
+      );
+    };
+
     try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: params.contents,
-        config: params.config,
-      });
+      const response = await attempt(baseCfg);
       const text = typeof response.text === 'string' ? response.text : '';
+      lastWorkingModel = model;
       return jsonResponse({
         model,
         text,
         candidates: [{ content: { parts: [{ text }] } }],
       });
     } catch (err) {
-      const info = extractErrorInfo(err);
+      let info = extractErrorInfo(err);
+      if (isSchemaUnsupportedError(info, baseCfg) && deadline - Date.now() > 4000) {
+        try {
+          const response = await attempt(stripResponseJsonSchema(baseCfg));
+          const text = typeof response.text === 'string' ? response.text : '';
+          lastWorkingModel = model;
+          return jsonResponse({
+            model,
+            text,
+            candidates: [{ content: { parts: [{ text }] } }],
+          });
+        } catch (retryErr) {
+          info = extractErrorInfo(retryErr);
+        }
+      }
       lastErr = info;
-      if (info.status !== 404 && info.status !== 503 && info.status !== 429) {
+      console.error(`[ai/analyze] model=${model} status=${info.status} msg=${String(info.message).slice(0, 160)}`);
+      if (!shouldFallbackModelError(info)) {
         return jsonResponse({ error: { code: info.status, message: info.message } }, info.status);
       }
     }

@@ -16,34 +16,55 @@ function toInlinePart(dataUrl: string) {
 }
 
 const API_BASE = import.meta.env.BASE_URL;
+const CLIENT_TIMEOUT_MS = 52_000;
+const STATUS_TIMEOUT_MS = 6_000;
 
 async function callServer(request: unknown) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
   let res: Response;
   try {
     res = await fetch(`${API_BASE}api/ai/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ request }),
+      signal: controller.signal,
     });
-  } catch {
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') {
+      throw new GeminiError('AIの応答がタイムアウトしました。もう一度ためすか、下のボタンから自分で入力して判定してください', 504);
+    }
     throw new GeminiError('通信できませんでした。ネットワークを確認してください', 0);
+  } finally {
+    clearTimeout(timer);
   }
   if (!res.ok) {
     let detail = '';
     try {
       detail = (await res.json())?.error?.message ?? '';
     } catch {
-      /* ignore */
+      /* non-JSON gateway error */
     }
+    const shortDetail = detail ? `（詳細: ${detail.slice(0, 140)}）` : '';
+    if (res.status === 504 || res.status === 408)
+      throw new GeminiError(`AIの応答がタイムアウトしました。もう一度ためすか、写真サイズを小さくしてください${shortDetail}`, res.status);
     if (res.status === 429 && /per day|PerDay|daily|quota|RESOURCE_EXHAUSTED/i.test(detail))
       throw new GeminiError('AIの利用上限（トークン上限）に達しました', 429);
     if (res.status === 429) throw new GeminiError('AIの利用上限またはアクセス集中に達しました', 429);
-    if (res.status === 401 || res.status === 403 || /API key not valid|API_KEY_INVALID|PERMISSION_DENIED/i.test(detail))
-      throw new GeminiError('Gemini API キーが無効または未設定です（Settings > Secrets を確認してください）', res.status);
+    if (/referer/i.test(detail))
+      throw new GeminiError(`APIキーのHTTPリファラー制限により拒否されました。Google Cloud側で制限を解除してください${shortDetail}`, res.status);
+    if (res.status === 401 || /API key not valid|API_KEY_INVALID|PERMISSION_DENIED/i.test(detail))
+      throw new GeminiError(`Gemini API キーが無効または権限不足です（環境変数 GEMINI_API_KEY を確認してください）${shortDetail}`, res.status);
+    if (res.status === 403)
+      throw new GeminiError(`サーバーへのアクセスが拒否されました（403）${shortDetail}`, res.status);
     if (res.status === 413) throw new GeminiError('写真が大きすぎます', 413);
     throw new GeminiError(`判定できませんでした（${res.status}）${detail ? `：${detail.slice(0, 120)}` : ''}`, res.status);
   }
-  return res.json();
+  try {
+    return await res.json();
+  } catch {
+    throw new GeminiError('サーバーからの応答を読み取れませんでした。もう一度ためしてください', 502);
+  }
 }
 
 type Part = { text?: string; thought?: boolean };
@@ -56,6 +77,9 @@ function textOf(json: any): string {
 
 function parseJson(text: string): unknown {
   const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/, '');
+  if (!cleaned) {
+    throw new GeminiError('AIから応答が空で返りました。もう一度ためしてください');
+  }
   try {
     return JSON.parse(cleaned);
   } catch {
@@ -109,11 +133,15 @@ export const geminiAnalysisProvider: AnalysisProvider = {
 
 /** アプリのサーバーで AI 判定が使えるか */
 export async function fetchServerStatus(): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), STATUS_TIMEOUT_MS);
   try {
-    const res = await fetch(`${API_BASE}api/ai/status`, { cache: 'no-store' });
+    const res = await fetch(`${API_BASE}api/ai/status`, { cache: 'no-store', signal: controller.signal });
     if (!res.ok) return false;
     return !!(await res.json())?.available;
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }

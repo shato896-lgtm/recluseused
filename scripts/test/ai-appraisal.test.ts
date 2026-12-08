@@ -1,14 +1,78 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildGenerateParams, resolveModels } from '../../server/aiProxy.mjs';
+import {
+  buildGenerateParams,
+  callWithTimeout,
+  configForModel,
+  isSchemaUnsupportedError,
+  normalizeApiKey,
+  orderModelsWithCache,
+  resolveModels,
+  shouldFallbackModelError,
+  stripResponseJsonSchema,
+} from '../../server/aiProxy.mjs';
 import { appraise } from '../../src/lib/appraise';
 import { ruleAnalyze } from '../../src/services/analysis/ruleProvider';
 
 test('resolveModels replaces invalid or deprecated models with active Gemini 4 models', () => {
-  assert.deepEqual(resolveModels(undefined), ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
-  assert.deepEqual(resolveModels('gemini-3.6-flash'), ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
-  assert.deepEqual(resolveModels('gemini-2.0-flash'), ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
-  assert.deepEqual(resolveModels('gemini-4-hydrogen'), ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+  assert.deepEqual(resolveModels(undefined), ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash']);
+  assert.deepEqual(resolveModels('gemini-3.6-flash'), ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash']);
+  assert.deepEqual(resolveModels('gemini-2.0-flash'), ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash']);
+  assert.deepEqual(resolveModels('gemini-4-hydrogen'), ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash']);
+  assert.equal(normalizeApiKey('  "AIzaTestKey123"  '), 'AIzaTestKey123');
+});
+
+test('configForModel applies low-latency thinking settings per model family and caches working model', () => {
+  const base = { responseMimeType: 'application/json' };
+  const g4 = configForModel(base, 'gemini-4-hydrogen');
+  assert.deepEqual(g4.thinkingConfig, { thinkingLevel: 'LOW' });
+  assert.equal('thinkingBudget' in g4.thinkingConfig, false);
+
+  const g25 = configForModel(base, 'gemini-2.5-flash');
+  assert.deepEqual(g25.thinkingConfig, { thinkingBudget: 0 });
+  assert.equal('thinkingLevel' in g25.thinkingConfig, false);
+
+  const g31 = configForModel(base, 'gemini-3.1-flash-lite');
+  assert.equal('thinkingConfig' in g31, false);
+
+  assert.deepEqual(orderModelsWithCache(['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'], 'gemini-2.5-flash'), [
+    'gemini-2.5-flash',
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite',
+  ]);
+  assert.deepEqual(orderModelsWithCache(['gemini-4-hydrogen', 'gemini-2.5-flash'], 'unknown-model'), [
+    'gemini-4-hydrogen',
+    'gemini-2.5-flash',
+  ]);
+});
+
+test('fallback eligibility, schema strip, and timeout guard behave safely', async () => {
+  assert.equal(shouldFallbackModelError({ status: 404, message: 'not found' }), true);
+  assert.equal(shouldFallbackModelError({ status: 504, message: 'timeout' }), true);
+  assert.equal(shouldFallbackModelError({ status: 429, message: 'quota' }), true);
+  assert.equal(shouldFallbackModelError({ status: 403, message: 'model not available' }), true);
+  assert.equal(shouldFallbackModelError({ status: 403, message: 'Requests from referer are blocked' }), false);
+  assert.equal(shouldFallbackModelError({ status: 403, message: 'API_KEY_INVALID' }), false);
+
+  const cfg = { systemInstruction: 'base', responseMimeType: 'application/json', responseJsonSchema: { type: 'object' } };
+  assert.equal(isSchemaUnsupportedError({ status: 400, message: 'Invalid responseJsonSchema anyOf' }, cfg), true);
+  assert.equal(isSchemaUnsupportedError({ status: 400, message: 'API_KEY_INVALID' }, cfg), false);
+
+  const stripped = stripResponseJsonSchema(cfg);
+  assert.equal('responseJsonSchema' in stripped, false);
+  assert.match(stripped.systemInstruction, /JSON Schema/);
+
+  await assert.rejects(
+    () =>
+      callWithTimeout(
+        (signal) =>
+          new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+          }),
+        1000,
+      ),
+    (err: { status?: number }) => err.status === 504,
+  );
 });
 
 test('buildGenerateParams strips deprecated sampling params and non-text modalities', () => {
