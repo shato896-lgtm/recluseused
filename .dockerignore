@@ -1,11 +1,13 @@
-node_modules
-dist
 .git
 .env
 .env.local
 .env.*.local
 .claude
+.astro
+.playwright-cli
+deploy/lolipop/api/config.php
 demo-video
 slides
 data/sources
 data/test-results
+
