@@ -11,6 +11,7 @@ const distDir = join(root, 'dist');
 const templateDir = join(root, 'deploy', 'lolipop');
 const sqliteFile = join(root, 'data', 'brands.sqlite');
 const outDir = join(root, 'lolipop-upload');
+const siteDir = join(root, 'site');
 const zipFile = join(root, 'recluse-lolipop.zip');
 const deployNowZip = join(root, 'recluse-deploynow.zip');
 
@@ -58,9 +59,13 @@ with zipfile.ZipFile(dst_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslev
 
 console.log('[1/4] TypeScript 型チェック & 本番ビルド (相対パス VITE_BASE=./)...');
 run('npx', ['tsc', '-b']);
-run('npx', ['vite', 'build'], { VITE_BASE: './' });
+run('npx', ['vite', 'build'], { NODE_ENV: 'production', VITE_BASE: './' });
 
-console.log('[2/4] lolipop-upload/ を構築中...');
+console.log('[2/4] site/ および lolipop-upload/ を構築中...');
+rmSync(siteDir, { recursive: true, force: true });
+mkdirSync(siteDir, { recursive: true });
+cpSync(distDir, siteDir, { recursive: true });
+
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 
@@ -95,6 +100,7 @@ const deployNowSize = statSync(deployNowZip).size;
 const fmtMb = (b) => `${(b / (1024 * 1024)).toFixed(2)} MB`;
 
 console.log('[4/4] 完了!');
-console.log(`  通常ロリポップ FTP フォルダ : lolipop-upload/ (${stats.count} ファイル, 合計 ${fmtMb(stats.bytes)})`);
-console.log(`  通常ロリポップ FTP ZIP      : recluse-lolipop.zip (${fmtMb(zipSize)})`);
-console.log(`  デプロイナウ静的専用 ZIP    : recluse-deploynow.zip (${distStats.count} ファイル, ${fmtMb(deployNowSize)})`);
+console.log(`  デプロイナウ GitHub 用フォルダ : site/ (${distStats.count} ファイル, 合計 ${fmtMb(distStats.bytes)})`);
+console.log(`  通常ロリポップ FTP フォルダ    : lolipop-upload/ (${stats.count} ファイル, 合計 ${fmtMb(stats.bytes)})`);
+console.log(`  通常ロリポップ FTP ZIP         : recluse-lolipop.zip (${fmtMb(zipSize)})`);
+console.log(`  デプロイナウ静的専用 ZIP       : recluse-deploynow.zip (${distStats.count} ファイル, ${fmtMb(deployNowSize)})`);
