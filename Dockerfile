@@ -1,17 +1,16 @@
 # Cloud Run などで動かすための最小構成。APIキーはイメージに入れず、実行時の環境変数 GEMINI_API_KEY で渡す
-FROM node:24-slim AS build
+FROM node:22-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --ignore-scripts
 COPY . .
 RUN npm run build
 
-FROM node:24-slim
+FROM node:22-slim
 WORKDIR /app
-ENV NODE_ENV=production PORT=8080
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=8080
 COPY --from=build /app/dist ./dist
-COPY server ./server
-# ブランドのデータベース（scripts/brands/build-db.mjs で作成。読み取り専用で使う）
-COPY data/brands.sqlite ./data/brands.sqlite
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/package.json ./package.json
 EXPOSE 8080
-CMD ["node", "server/server.mjs"]
+CMD ["node", "dist/server/entry.mjs"]
